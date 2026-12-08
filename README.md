@@ -34,10 +34,10 @@ Without a checkout, straight from the private repo (needs SSH access to it):
 
 ```sh
 claude mcp add voice-bridge -- uvx --from \
-  "git+ssh://git@<git-host>/<org>/<repo>.git#subdirectory=qa/voice_bridge_mcp" voice-bridge-mcp
+  "git+ssh://git@github.com/tanish111/voice-bridge-mcp.git@v0.2.0" voice-bridge-mcp
 ```
 
-Use `uvx --refresh ...` or pin `...git@<tag>#subdirectory=...` to control updates.
+Use `uvx --refresh ...` or pin a tag (`...voice-bridge-mcp.git@v0.2.0`) to control updates.
 
 The first start downloads faster-whisper and Playwright and can exceed some clients' startup timeout.
 To avoid that, warm the cache once by running the same command by hand, then stop it with Ctrl-C:
