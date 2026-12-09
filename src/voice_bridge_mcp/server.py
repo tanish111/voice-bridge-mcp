@@ -7,7 +7,7 @@ The page never touches real devices:
     (any site, any API) and mutes that browser at the OS level. Other apps keep their sound. `listen`
     reads from that stream. If the tap can't start, an in-page fallback captures WebRTC/element audio.
 
-Tools: open_interview, say, speak, listen, status, click, screenshot, eval_js, close.
+Tools: open_interview, say, speak, listen, status, click, fill, screenshot, eval_js, close.
 
 Run (stdio MCP):  voice-bridge-mcp
 The protocol layer is a minimal JSON-RPC 2.0 over newline-delimited stdio, per the MCP stdio transport.
@@ -40,6 +40,7 @@ OUT_DIR.mkdir(exist_ok=True)
 HERE = Path(__file__).resolve().parent
 TAP_SRC = HERE / "proctap.swift"
 TAP_BIN = Path.home() / ".cache" / "voice_bridge" / "proctap"
+CHROME_PROFILE = Path(os.environ.get("VOICE_BRIDGE_CHROME_PROFILE", Path.home() / ".cache" / "voice_bridge" / "chrome_profile"))
 
 
 class ProcTap:
@@ -310,33 +311,56 @@ class Bridge:
         await self.page.mouse.click(2, 2)
         await self.page.evaluate("window.__simResume && window.__simResume()")
 
-    async def open_interview(self, url: str, headless: bool = True) -> dict:
+    async def open_interview(self, url: str, headless: bool = True, browser: str = "webkit") -> dict:
+        """browser="webkit" (Playwright WebKit) or "chrome" (installed Google Chrome with a persistent profile
+        at CHROME_PROFILE, so a Google sign-in survives restarts; needed for Google Meet)."""
         await self.close()
         self.pw = await async_playwright().start()
         tag = uuid.uuid4().hex
+        env = {**os.environ, "VOICE_BRIDGE_TAG": tag}
+        if browser == "chrome":
+            CHROME_PROFILE.mkdir(parents=True, exist_ok=True)
+            self.context = await self.pw.chromium.launch_persistent_context(
+                str(CHROME_PROFILE), channel="chrome", headless=headless, env=env,
+                ignore_default_args=["--enable-automation"], args=["--disable-blink-features=AutomationControlled"],
+                viewport={"width": 1440, "height": 900})
+            # Chrome's audio helper doesn't keep the env tag, so the tap also matches the browser's process tree.
+            out = subprocess.run(["pgrep", "-f", f"MacOS/Google Chrome .*{CHROME_PROFILE}"], capture_output=True, text=True).stdout
+            roots = [int(x) for x in out.split()]
+        else:
+            try:
+                self.browser = await self.pw.webkit.launch(headless=headless, env=env)
+            except Exception as e:
+                if "Executable doesn't exist" not in str(e):
+                    raise
+                # First run: fetch Playwright's WebKit build, then retry.
+                await asyncio.to_thread(subprocess.run, [sys.executable, "-m", "playwright", "install", "webkit"], check=True,
+                                        capture_output=True)
+                self.browser = await self.pw.webkit.launch(headless=headless, env=env)
+            self.context = await self.browser.new_context(viewport={"width": 1440, "height": 900})
+            roots = []
         try:
-            self.tap = ProcTap(tag)
+            self.tap = ProcTap(tag, roots)
         except Exception as e:
             self.log_lines.append(f"proctap unavailable, using in-page capture: {e!r}")
             self.tap = None
-        try:
-            self.browser = await self.pw.webkit.launch(headless=headless, env={**os.environ, "VOICE_BRIDGE_TAG": tag})
-        except Exception as e:
-            if "Executable doesn't exist" not in str(e):
-                raise
-            # First run: fetch Playwright's WebKit build, then retry.
-            await asyncio.to_thread(subprocess.run, [sys.executable, "-m", "playwright", "install", "webkit"], check=True,
-                                    capture_output=True)
-            self.browser = await self.pw.webkit.launch(headless=headless, env={**os.environ, "VOICE_BRIDGE_TAG": tag})
-        self.context = await self.browser.new_context(viewport={"width": 1440, "height": 900})
         await self.context.expose_binding("__simTTS", self._tts_binding)
         # With the OS tap running, pages play normally (the tap mutes and records them).
         await self.context.add_init_script(("window.__simOsTap = true;\n" if self.tap else "") + INIT_JS)
-        self.page = await self.context.new_page()
+        self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
         self.page.on("console", lambda m: self.log_lines.append(f"{m.type}: {m.text[:300]}") if m.type in ("error", "warning") else None)
         await self.page.goto(url, wait_until="domcontentloaded", timeout=120000)
         await asyncio.sleep(3)
         return await self.status()
+
+    async def fill(self, text: str, label: str = "") -> dict:
+        """Type into a text field (by label/placeholder, else the first visible textbox)."""
+        assert self.page, "call open_interview first"
+        loc = self.page.get_by_label(label).first if label else self.page.get_by_role("textbox").first
+        if label and await loc.count() == 0:
+            loc = self.page.get_by_placeholder(label).first
+        await loc.fill(text, timeout=5000)
+        return {"filled": text}
 
     @staticmethod
     def _tts_b64(text: str, voice: str = "Samantha", rate_wpm: int = 175) -> str:
@@ -418,7 +442,9 @@ class Bridge:
         wav = OUT_DIR / f"agent_{int(time.time() * 1000)}.wav"
         with wave.open(str(wav), "wb") as w:
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(pcm.tobytes())
-        out.update({"heard": voiced > 0.02, "voiced_ratio": round(voiced, 3), "peak": round(float(np.max(np.abs(f))), 3), "wav": str(wav)})
+        # Judge by voiced seconds, not ratio: a short reply in a long buffer is still speech.
+        voiced_s = voiced * len(f) / rate
+        out.update({"heard": voiced > 0.02 or voiced_s > 0.5, "voiced_seconds": round(voiced_s, 2), "voiced_ratio": round(voiced, 3), "peak": round(float(np.max(np.abs(f))), 3), "wav": str(wav)})
         if transcribe and out["heard"]:
             await warm
             out["transcript"] = await asyncio.get_running_loop().run_in_executor(None, self._transcribe, wav)
@@ -467,6 +493,8 @@ class Bridge:
     async def close(self) -> dict:
         if self.browser:
             await self.browser.close()
+        elif self.context:
+            await self.context.close()
         if self.pw:
             await self.pw.stop()
         if self.tap:
@@ -477,7 +505,8 @@ class Bridge:
 
 TOOLS = [
     {"name": "open_interview", "description": "Open any URL in Playwright WebKit with a virtual mic/camera; the browser's audio is muted at the OS level and recorded for listen.",
-     "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "headless": {"type": "boolean", "default": True}}, "required": ["url"]}},
+     "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "headless": {"type": "boolean", "default": True},
+         "browser": {"type": "string", "enum": ["webkit", "chrome"], "default": "webkit", "description": "chrome = installed Google Chrome with a persistent profile (sign in once); use for Google Meet"}}, "required": ["url"]}},
     {"name": "say", "description": "Speak text into the virtual microphone (macOS `say`).",
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "voice": {"type": "string"}, "rate_wpm": {"type": "integer"}}, "required": ["text"]}},
     {"name": "speak", "description": "Speak text with the page's window.speechSynthesis API, redirected into the virtual microphone (the page itself calling speechSynthesis.speak is redirected the same way).",
@@ -487,6 +516,8 @@ TOOLS = [
     {"name": "status", "description": "Mic/capture state, visible buttons and page text.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "click", "description": "Click a button or text on the page.",
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
+    {"name": "fill", "description": "Type text into a field, by label or placeholder (default: first textbox).",
+     "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "label": {"type": "string"}}, "required": ["text"]}},
     {"name": "screenshot", "description": "Save a screenshot and return its path.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "eval_js", "description": "Evaluate a JS expression in the page (debugging).",
      "inputSchema": {"type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]}},

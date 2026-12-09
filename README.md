@@ -7,7 +7,8 @@ MCP server that lets an agent use a real web page by voice in Playwright WebKit 
   only that browser. `listen` returns a WAV and a transcript (faster-whisper, local).
 - **speechSynthesis into the mic.** Browsers send `speechSynthesis` straight to the OS speaker with no stream,
   so the page's `speechSynthesis.speak()` is redirected: macOS TTS renders it into the virtual mic. `speak` uses it.
-- Tools: `open_interview` (any URL), `say`, `speak`, `listen`, `status`, `click`, `screenshot`, `eval_js`, `close`.
+- Tools: `open_interview` (any URL, `browser`: `webkit` or `chrome`), `say`, `speak`, `listen`, `status`, `click`, `fill`,
+  `screenshot`, `eval_js`, `close`.
 
 Requirements: macOS 14.2+, Xcode command line tools (`swiftc`), `uv`.
 First use: macOS asks once to allow audio recording for the terminal/agent app.
@@ -47,6 +48,18 @@ To avoid that, warm the cache once by running the same command by hand, then sto
 ```sh
 uv run --directory /absolute/path/to/qa/voice_bridge_mcp voice-bridge-mcp --install-browser
 ```
+
+## Example: Google Meet
+
+Meet blocks Playwright WebKit and anonymous automated guests, so use `browser: "chrome"` (your installed Google
+Chrome, persistent profile at `~/.cache/voice_bridge/chrome_profile`, override with `VOICE_BRIDGE_CHROME_PROFILE`).
+
+1. `open_interview {url: "https://meet.google.com/xxx-xxxx-xxx", browser: "chrome", headless: false}`
+2. First time only: sign in to a (test) Google account in that window. The profile keeps the sign-in.
+3. `click {text: "Ask to join"}` (or "Join now"), and admit the bot from the host side.
+4. `speak {text: "Hello"}` or `say {text: "Hello"}`, then `listen {seconds: 15}` for a transcript.
+
+Join as the host from a different account than the bot's.
 
 ## Cleanup
 
