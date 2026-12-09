@@ -5,7 +5,9 @@ MCP server that lets an agent use a real web page by voice in Playwright WebKit 
 - **Virtual mic/camera.** `say` speaks text into the page's microphone. No permission prompts.
 - **Virtual speaker.** A Core Audio process tap records everything the browser plays (any site) and mutes
   only that browser. `listen` returns a WAV and a transcript (faster-whisper, local).
-- Tools: `open_interview` (any URL), `say`, `listen`, `status`, `click`, `screenshot`, `eval_js`, `close`.
+- **speechSynthesis into the mic.** Browsers send `speechSynthesis` straight to the OS speaker with no stream,
+  so the page's `speechSynthesis.speak()` is redirected: macOS TTS renders it into the virtual mic. `speak` uses it.
+- Tools: `open_interview` (any URL), `say`, `speak`, `listen`, `status`, `click`, `screenshot`, `eval_js`, `close`.
 
 Requirements: macOS 14.2+, Xcode command line tools (`swiftc`), `uv`.
 First use: macOS asks once to allow audio recording for the terminal/agent app.

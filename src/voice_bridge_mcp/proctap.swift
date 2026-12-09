@@ -15,6 +15,8 @@ func log(_ s: String) { FileHandle.standardError.write(("proctap: " + s + "\n").
 // Processes are matched by an environment marker (VOICE_BRIDGE_TAG=<tag>) set when the browser is launched.
 // WebKit's GPU/WebContent XPC services are reparented to launchd but inherit that environment.
 let tag: String = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : ""
+// Optional: also match descendants of these pids (e.g. a Chrome browser whose helpers lack the env marker).
+let rootPids: Set<pid_t> = Set(CommandLine.arguments.dropFirst(2).compactMap { pid_t($0) })
 if tag.isEmpty { log("usage: proctap <tag>"); exit(2) }
 let marker = "VOICE_BRIDGE_TAG=" + tag
 
@@ -64,13 +66,23 @@ func refreshRoots() {
   }
 }
 var matchCache: [pid_t: Bool] = [:]
+func parentPid(_ pid: pid_t) -> pid_t {
+  var info = proc_bsdinfo()
+  guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0 else { return 0 }
+  return pid_t(info.pbi_ppid)
+}
 func inTree(_ pid: pid_t) -> Bool {
   if pid <= 0 { return false }
   if let m = matchCache[pid] { return m }
   if roots.isEmpty { refreshRoots() }
   let path = exePath(pid); let st = startTime(pid)
-  var m = false
-  if let d = webkitDir(path) {
+  // Any process carrying the marker counts, or whose ancestor does (Chrome's audio helper is a child of
+  // the tagged browser but may not inherit its environment).
+  var m = environmentHasMarker(pid)
+  var anc = parentPid(pid)
+  if rootPids.contains(pid) { m = true }
+  for _ in 0..<4 where !m && anc > 1 { m = rootPids.contains(anc) || environmentHasMarker(anc); anc = parentPid(anc) }
+  if !m, let d = webkitDir(path) {
     m = environmentHasMarker(pid) || roots.contains { $0.dir == d && st >= $0.start - 1 && st <= $0.start + 15 }
   }
   matchCache[pid] = m; return m

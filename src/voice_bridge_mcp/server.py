@@ -7,7 +7,7 @@ The page never touches real devices:
     (any site, any API) and mutes that browser at the OS level. Other apps keep their sound. `listen`
     reads from that stream. If the tap can't start, an in-page fallback captures WebRTC/element audio.
 
-Tools: open_interview, say, listen, status, click, screenshot, eval_js, close.
+Tools: open_interview, say, speak, listen, status, click, screenshot, eval_js, close.
 
 Run (stdio MCP):  voice-bridge-mcp
 The protocol layer is a minimal JSON-RPC 2.0 over newline-delimited stdio, per the MCP stdio transport.
@@ -47,11 +47,11 @@ class ProcTap:
 
     MAX_SECONDS = 300
 
-    def __init__(self, tag: str) -> None:
+    def __init__(self, tag: str, root_pids: list[int] | None = None) -> None:
         if not TAP_BIN.exists() or TAP_BIN.stat().st_mtime < TAP_SRC.stat().st_mtime:
             TAP_BIN.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run(["swiftc", "-O", str(TAP_SRC), "-o", str(TAP_BIN)], check=True, capture_output=True)
-        self.proc = subprocess.Popen([str(TAP_BIN), tag], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        self.proc = subprocess.Popen([str(TAP_BIN), tag, *map(str, root_pids or [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=open(OUT_DIR / "proctap.log", "ab"))
         self.rate = 0
         self.chunks: deque[np.ndarray] = deque()
@@ -226,17 +226,56 @@ INIT_JS = r"""
     const c = getCap();
     const src = c.ctx.createMediaStreamSource(new MediaStream([track]));
     origConnect.call(src, c.mix);
+    // Chrome only feeds a remote WebRTC track into WebAudio while a media element is consuming it.
+    try { const a = new Audio(); a.__simTapped = true; a.srcObject = new MediaStream([track]);
+          mutedDesc.set.call(a, true); origPlay.call(a).catch(() => {}); (sim.sinks = sim.sinks || []).push(a); } catch (e) {}
     sim.remoteTracks += 1; sim.sources.webrtc += 1;
     if (c.ctx.state !== 'running') c.ctx.resume().catch(e => sim.errors.push('cap resume: ' + e));
   }
   const PC = window.RTCPeerConnection;
   window.RTCPeerConnection = function (...args) {
     const pc = new PC(...args);
+    (sim.pcs = sim.pcs || []).push(pc);
     pc.addEventListener('track', (e) => { if (e.track.kind === 'audio') { try { capture(e.track); } catch (err) { sim.errors.push('capture: ' + err); } } });
     return pc;
   };
   window.RTCPeerConnection.prototype = PC.prototype;
   Object.setPrototypeOf(window.RTCPeerConnection, PC);
+
+  // ---- speechSynthesis: the real API plays straight to the OS speaker and exposes no stream, so it can't
+  // feed a mic. Instead, speak() is redirected: the bridge renders the utterance with macOS TTS (the same
+  // system voices WebKit uses) and plays it into the virtual mic. Utterance start/end events still fire.
+  // __simTTS (a Playwright binding) may be attached after this script runs, so it is looked up at call time.
+  if (window.speechSynthesis) {
+    const ss = window.speechSynthesis;
+    const queue = []; let current = null;
+    const fire = (u, type, extra) => {
+      let ev; try { ev = new SpeechSynthesisEvent(type, { utterance: u, ...(extra || {}) }); } catch (e) { ev = new Event(type); }
+      try { u.dispatchEvent(ev); } catch (e) {}
+    };
+    async function next() {
+      if (current || !queue.length) return;
+      const u = current = queue.shift();
+      try {
+        const b64 = await window.__simTTS(String(u.text || ''), u.voice ? u.voice.name : '', u.lang || '',
+                                           Number(u.rate) || 1);
+        const r = await window.__simSpeak(b64);
+        fire(u, 'start');
+        await new Promise(res => { u.__simTimer = setTimeout(res, r.seconds * 1000); u.__simDone = res; });
+        fire(u, 'end', { elapsedTime: r.seconds * 1000 });
+      } catch (e) { sim.errors.push('speechSynthesis: ' + e); fire(u, 'error', { error: 'synthesis-failed' }); }
+      current = null; next();
+    }
+    // Like MediaDevices, WebKit ignores overrides on the instance, so patch the prototype.
+    const proto = Object.getPrototypeOf(ss);
+    const defSS = (name, desc) => {
+      try { Object.defineProperty(proto, name, { configurable: true, ...desc }); } catch (e) { sim.errors.push('define speechSynthesis.' + name + ': ' + e); }
+    };
+    defSS('speak', { writable: true, value: (u) => { queue.push(u); next(); } });
+    defSS('cancel', { writable: true, value: () => { queue.length = 0; if (current && current.__simDone) { clearTimeout(current.__simTimer); current.__simDone(); } } });
+    defSS('speaking', { get: () => !!current });
+    defSS('pending', { get: () => queue.length > 0 });
+  }
 
   window.__simResume = async () => {
     for (const c of sim.ours) { if (c.state !== 'running') { try { await c.resume(); } catch (e) {} } }
@@ -290,6 +329,7 @@ class Bridge:
                                     capture_output=True)
             self.browser = await self.pw.webkit.launch(headless=headless, env={**os.environ, "VOICE_BRIDGE_TAG": tag})
         self.context = await self.browser.new_context(viewport={"width": 1440, "height": 900})
+        await self.context.expose_binding("__simTTS", self._tts_binding)
         # With the OS tap running, pages play normally (the tap mutes and records them).
         await self.context.add_init_script(("window.__simOsTap = true;\n" if self.tap else "") + INIT_JS)
         self.page = await self.context.new_page()
@@ -298,15 +338,42 @@ class Bridge:
         await asyncio.sleep(3)
         return await self.status()
 
+    @staticmethod
+    def _tts_b64(text: str, voice: str = "Samantha", rate_wpm: int = 175) -> str:
+        aiff = OUT_DIR / f"say_{time.time_ns()}.aiff"
+        wav = aiff.with_suffix(".wav")
+        cmd = ["say", "-r", str(rate_wpm), "-o", str(aiff), text]
+        if subprocess.run(cmd[:1] + ["-v", voice] + cmd[1:], capture_output=True).returncode != 0:
+            subprocess.run(cmd, check=True, capture_output=True)  # unknown voice name: system default voice
+        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@24000", "-c", "1", str(aiff), str(wav)], check=True)
+        return base64.b64encode(wav.read_bytes()).decode()
+
+    async def _tts_binding(self, _source: Any, text: str, voice: str, lang: str, rate: float) -> str:
+        # Called by the page's patched speechSynthesis.speak(). Utterance rate 1.0 ~ 175 wpm.
+        wpm = int(max(80, min(500, 175 * (rate or 1))))
+        return await asyncio.to_thread(self._tts_b64, text, voice or "Samantha", wpm)
+
     async def say(self, text: str, voice: str = "Samantha", rate_wpm: int = 175) -> dict:
         assert self.page, "call open_interview first"
-        aiff = OUT_DIR / f"say_{int(time.time() * 1000)}.aiff"
-        wav = aiff.with_suffix(".wav")
-        subprocess.run(["say", "-v", voice, "-r", str(rate_wpm), "-o", str(aiff), text], check=True)
-        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@24000", "-c", "1", str(aiff), str(wav)], check=True)
+        b64 = await asyncio.to_thread(self._tts_b64, text, voice, rate_wpm)
         await self._gesture()
-        res = await self.page.evaluate("b => window.__simSpeak(b)", base64.b64encode(wav.read_bytes()).decode())
+        res = await self.page.evaluate("b => window.__simSpeak(b)", b64)
         return {"spoken": text, **res}
+
+    async def speak(self, text: str, voice: str = "", rate: float = 1.0, wait: bool = True) -> dict:
+        """Speak via the page's own window.speechSynthesis API; audio lands in the virtual mic."""
+        assert self.page, "call open_interview first"
+        await self._gesture()
+        return await self.page.evaluate("""async ([text, voice, rate, wait]) => {
+            const u = new SpeechSynthesisUtterance(text);
+            u.rate = rate;
+            if (voice) { const v = speechSynthesis.getVoices().find(v => v.name === voice); if (v) u.voice = v; }
+            const t0 = performance.now();
+            const done = new Promise(res => { u.onend = () => res('end'); u.onerror = (e) => res('error: ' + (e.error || e)); });
+            speechSynthesis.speak(u);
+            const result = wait ? await done : 'queued';
+            return { spoken: text, via: 'speechSynthesis -> virtual mic', result, seconds: (performance.now() - t0) / 1000 };
+        }""", [text, voice, rate, wait])
 
     def _load_model(self) -> None:
         if self.whisper is None:
@@ -413,6 +480,8 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "headless": {"type": "boolean", "default": True}}, "required": ["url"]}},
     {"name": "say", "description": "Speak text into the virtual microphone (macOS `say`).",
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "voice": {"type": "string"}, "rate_wpm": {"type": "integer"}}, "required": ["text"]}},
+    {"name": "speak", "description": "Speak text with the page's window.speechSynthesis API, redirected into the virtual microphone (the page itself calling speechSynthesis.speak is redirected the same way).",
+     "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "voice": {"type": "string", "description": "speechSynthesis voice name, e.g. Samantha"}, "rate": {"type": "number", "default": 1.0}, "wait": {"type": "boolean", "default": True}}, "required": ["text"]}},
     {"name": "listen", "description": "Wait N seconds, then return all audio the browser played since the last listen (any site): whether speech was heard, a WAV path, and a transcript.",
      "inputSchema": {"type": "object", "properties": {"seconds": {"type": "number", "default": 8}, "transcribe": {"type": "boolean", "default": True}}}},
     {"name": "status", "description": "Mic/capture state, visible buttons and page text.", "inputSchema": {"type": "object", "properties": {}}},
