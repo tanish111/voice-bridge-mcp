@@ -1,4 +1,4 @@
-# voice-bridge-mcp (macOS only, internal)
+# voice-bridge-mcp (macOS and Windows, internal)
 
 MCP server that lets an agent use a real web page by voice in Playwright WebKit (the Safari engine):
 
@@ -11,6 +11,7 @@ MCP server that lets an agent use a real web page by voice in Playwright WebKit 
   `screenshot`, `eval_js`, `close`.
 
 Requirements: macOS 14.2+, Xcode command line tools (`swiftc`), `uv`.
+Or Windows 10 2004+ (build 19041) / Windows 11, `uv`, PowerShell (built in).
 First use: macOS asks once to allow audio recording for the terminal/agent app.
 
 ## Install and register (one step)
@@ -66,3 +67,18 @@ Join as the host from a different account than the bot's.
 The audio tap (and the macOS purple recording indicator) is stopped when `close` is called, when the session is
 idle for `VOICE_BRIDGE_IDLE_SECONDS` (default 600, `0` disables), when the server gets SIGTERM/SIGINT/SIGHUP, and
 orphaned taps from a crashed server are killed on the next start.
+
+## Windows
+
+Everything except the OS layer is shared (MCP server, in-page mic/camera/speechSynthesis script, Whisper, tools).
+Only these parts differ:
+
+| Piece | macOS | Windows |
+|---|---|---|
+| Speaker capture | `proctap.swift` (Core Audio process tap) | `winproctap.py` (WASAPI process loopback of the server's process tree) |
+| Muting the browser | tap `muteBehavior = .muted` | mixer session mute of those processes (`VOICE_BRIDGE_WIN_MUTE=0` to disable) |
+| TTS for `say`/`speak` | `say` + `afconvert` | SAPI via PowerShell `System.Speech` (voices like `Microsoft Zira Desktop`) |
+
+Register the same way, with a Windows path: `uv run --directory C:\path\to\voice_bridge_mcp voice-bridge-mcp`.
+If the tap can't start, `listen` falls back to in-page capture automatically.
+Diagnostics go to `%TEMP%\voice_bridge\proctap.log`.

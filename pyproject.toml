@@ -1,10 +1,11 @@
 [project]
 name = "voice-bridge-mcp"
 version = "0.2.0"
-description = "MCP server: drive any web page in WebKit (Safari engine) with a virtual mic, and hear everything it plays. macOS only."
+description = "MCP server: drive any web page in WebKit (Safari engine) with a virtual mic, and hear everything it plays. macOS and Windows."
 requires-python = ">=3.11,<3.13"
-dependencies = ["playwright==1.44.0", "numpy", "faster-whisper"]
-classifiers = ["Operating System :: MacOS", "Private :: Do Not Upload"]
+dependencies = ["playwright==1.44.0", "numpy", "faster-whisper",
+                "comtypes; sys_platform == 'win32'", "pycaw; sys_platform == 'win32'", "psutil; sys_platform == 'win32'"]
+classifiers = ["Operating System :: MacOS", "Operating System :: Microsoft :: Windows", "Private :: Do Not Upload"]
 
 [project.scripts]
 voice-bridge-mcp = "voice_bridge_mcp.server:main"

@@ -1,9 +1,11 @@
 """Voice bridge MCP server: drive an AI interview in Playwright WebKit (Safari engine) as a virtual candidate.
 
 The page never touches real devices:
-  * Microphone: a WebAudio graph that is silent until `say` plays macOS `say` speech into it.
+  * Microphone: a WebAudio graph that is silent until `say` plays TTS speech into it
+    (macOS `say`, or SAPI on Windows).
   * Camera: a moving canvas.
-  * Speakers: a Core Audio process tap (proctap.swift, macOS 14.2+) captures ALL audio the browser plays
+  * Speakers: an OS process tap (proctap.swift: Core Audio, macOS 14.2+; winproctap.py: WASAPI process
+    loopback, Windows 10 2004+) captures ALL audio the browser plays
     (any site, any API) and mutes that browser at the OS level. Other apps keep their sound. `listen`
     reads from that stream. If the tap can't start, an in-page fallback captures WebRTC/element audio.
 
@@ -40,6 +42,8 @@ OUT_DIR.mkdir(exist_ok=True)
 HERE = Path(__file__).resolve().parent
 TAP_SRC = HERE / "proctap.swift"
 TAP_BIN = Path.home() / ".cache" / "voice_bridge" / "proctap"
+IS_WIN = sys.platform == "win32"
+DEFAULT_VOICE = "" if IS_WIN else "Samantha"
 CHROME_PROFILE = Path(os.environ.get("VOICE_BRIDGE_CHROME_PROFILE", Path.home() / ".cache" / "voice_bridge" / "chrome_profile"))
 
 
@@ -49,10 +53,15 @@ class ProcTap:
     MAX_SECONDS = 300
 
     def __init__(self, tag: str, root_pids: list[int] | None = None) -> None:
-        if not TAP_BIN.exists() or TAP_BIN.stat().st_mtime < TAP_SRC.stat().st_mtime:
-            TAP_BIN.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["swiftc", "-O", str(TAP_SRC), "-o", str(TAP_BIN)], check=True, capture_output=True)
-        self.proc = subprocess.Popen([str(TAP_BIN), tag, *map(str, root_pids or [])], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        if IS_WIN:
+            # WASAPI process loopback of this server's process tree (every browser we launch is in it).
+            cmd = [sys.executable, "-m", "voice_bridge_mcp.winproctap", str(os.getpid())]
+        else:
+            if not TAP_BIN.exists() or TAP_BIN.stat().st_mtime < TAP_SRC.stat().st_mtime:
+                TAP_BIN.parent.mkdir(parents=True, exist_ok=True)
+                subprocess.run(["swiftc", "-O", str(TAP_SRC), "-o", str(TAP_BIN)], check=True, capture_output=True)
+            cmd = [str(TAP_BIN), tag, *map(str, root_pids or [])]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=open(OUT_DIR / "proctap.log", "ab"))
         self.rate = 0
         self.chunks: deque[np.ndarray] = deque()
@@ -93,6 +102,29 @@ class ProcTap:
             self.proc.wait(timeout=3)
         except Exception:
             self.proc.kill()
+
+WIN_TTS_PS = r"""
+Add-Type -AssemblyName System.Speech
+$s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+if ($env:VB_VOICE) { try { $s.SelectVoice($env:VB_VOICE) } catch { } }
+$s.Rate = [int]$env:VB_RATE
+$fmt = New-Object System.Speech.AudioFormat.SpeechAudioFormatInfo(24000, [System.Speech.AudioFormat.AudioBitsPerSample]::Sixteen, [System.Speech.AudioFormat.AudioChannel]::Mono)
+$s.SetOutputToWaveFile($env:VB_OUT, $fmt)
+$s.Speak($env:VB_TEXT)
+$s.Dispose()
+"""
+
+
+def _win_tts(text: str, voice: str, rate_wpm: int) -> Path:
+    """Windows stand-in for macOS `say` + `afconvert`: SAPI (System.Speech) renders a 24 kHz mono WAV.
+    Text and options travel in env vars so no quoting is needed. SAPI rate is -10..10, 0 ~ 175 wpm."""
+    wav = OUT_DIR / f"say_{time.time_ns()}.wav"
+    env = {**os.environ, "VB_TEXT": text, "VB_VOICE": voice or "", "VB_OUT": str(wav),
+           "VB_RATE": str(max(-10, min(10, round((rate_wpm - 175) / 25))))}
+    subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", WIN_TTS_PS], env=env, check=True,
+                   capture_output=True, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return wav
+
 
 INIT_JS = r"""
 (() => {
@@ -244,7 +276,7 @@ INIT_JS = r"""
   Object.setPrototypeOf(window.RTCPeerConnection, PC);
 
   // ---- speechSynthesis: the real API plays straight to the OS speaker and exposes no stream, so it can't
-  // feed a mic. Instead, speak() is redirected: the bridge renders the utterance with macOS TTS (the same
+  // feed a mic. Instead, speak() is redirected: the bridge renders the utterance with OS TTS (the same
   // system voices WebKit uses) and plays it into the virtual mic. Utterance start/end events still fire.
   // __simTTS (a Playwright binding) may be attached after this script runs, so it is looked up at call time.
   if (window.speechSynthesis) {
@@ -325,7 +357,7 @@ class Bridge:
                 ignore_default_args=["--enable-automation"], args=["--disable-blink-features=AutomationControlled"],
                 viewport={"width": 1440, "height": 900})
             # Chrome's audio helper doesn't keep the env tag, so the tap also matches the browser's process tree.
-            out = subprocess.run(["pgrep", "-f", f"MacOS/Google Chrome .*{CHROME_PROFILE}"], capture_output=True, text=True).stdout
+            out = "" if IS_WIN else subprocess.run(["pgrep", "-f", f"MacOS/Google Chrome .*{CHROME_PROFILE}"], capture_output=True, text=True).stdout
             roots = [int(x) for x in out.split()]
         else:
             try:
@@ -363,7 +395,10 @@ class Bridge:
         return {"filled": text}
 
     @staticmethod
-    def _tts_b64(text: str, voice: str = "Samantha", rate_wpm: int = 175) -> str:
+    def _tts_b64(text: str, voice: str = DEFAULT_VOICE, rate_wpm: int = 175) -> str:
+        if IS_WIN:
+            return base64.b64encode(_win_tts(text, voice, rate_wpm).read_bytes()).decode()
+        voice = voice or "Samantha"
         aiff = OUT_DIR / f"say_{time.time_ns()}.aiff"
         wav = aiff.with_suffix(".wav")
         cmd = ["say", "-r", str(rate_wpm), "-o", str(aiff), text]
@@ -375,9 +410,9 @@ class Bridge:
     async def _tts_binding(self, _source: Any, text: str, voice: str, lang: str, rate: float) -> str:
         # Called by the page's patched speechSynthesis.speak(). Utterance rate 1.0 ~ 175 wpm.
         wpm = int(max(80, min(500, 175 * (rate or 1))))
-        return await asyncio.to_thread(self._tts_b64, text, voice or "Samantha", wpm)
+        return await asyncio.to_thread(self._tts_b64, text, voice or DEFAULT_VOICE, wpm)
 
-    async def say(self, text: str, voice: str = "Samantha", rate_wpm: int = 175) -> dict:
+    async def say(self, text: str, voice: str = DEFAULT_VOICE, rate_wpm: int = 175) -> dict:
         assert self.page, "call open_interview first"
         b64 = await asyncio.to_thread(self._tts_b64, text, voice, rate_wpm)
         await self._gesture()
@@ -507,7 +542,7 @@ TOOLS = [
     {"name": "open_interview", "description": "Open any URL in Playwright WebKit with a virtual mic/camera; the browser's audio is muted at the OS level and recorded for listen.",
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "headless": {"type": "boolean", "default": True},
          "browser": {"type": "string", "enum": ["webkit", "chrome"], "default": "webkit", "description": "chrome = installed Google Chrome with a persistent profile (sign in once); use for Google Meet"}}, "required": ["url"]}},
-    {"name": "say", "description": "Speak text into the virtual microphone (macOS `say`).",
+    {"name": "say", "description": "Speak text into the virtual microphone (macOS `say` / Windows SAPI).",
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "voice": {"type": "string"}, "rate_wpm": {"type": "integer"}}, "required": ["text"]}},
     {"name": "speak", "description": "Speak text with the page's window.speechSynthesis API, redirected into the virtual microphone (the page itself calling speechSynthesis.speak is redirected the same way).",
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "voice": {"type": "string", "description": "speechSynthesis voice name, e.g. Samantha"}, "rate": {"type": "number", "default": 1.0}, "wait": {"type": "boolean", "default": True}}, "required": ["text"]}},
@@ -529,7 +564,10 @@ IDLE_SECONDS = float(os.environ.get("VOICE_BRIDGE_IDLE_SECONDS", "600"))
 
 
 def kill_orphan_taps() -> None:
-    """proctap helpers whose server died (reparented to launchd) keep the macOS recording indicator on."""
+    """proctap helpers whose server died (reparented to launchd) keep the macOS recording indicator on.
+    On Windows the helper exits by itself when the server (its loopback root) goes away."""
+    if IS_WIN:
+        return
     out = subprocess.run(["ps", "-Ao", "pid=,ppid=,comm="], capture_output=True, text=True).stdout
     for row in out.splitlines():
         parts = row.split(None, 2)
@@ -552,8 +590,13 @@ async def serve() -> None:
         if bridge.tap:
             bridge.tap.stop()
         os._exit(0)
-    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-        loop.add_signal_handler(sig, on_signal)
+    for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
+        if sig is None:
+            continue
+        try:
+            loop.add_signal_handler(sig, on_signal)
+        except NotImplementedError:  # Windows event loops: plain handlers instead
+            signal.signal(sig, lambda *_: on_signal())
 
     # Close an abandoned session so the audio tap (and the recording indicator) does not linger.
     async def idle_watch() -> None:
@@ -608,15 +651,23 @@ async def serve() -> None:
 
 
 def main() -> None:
-    if sys.platform != "darwin":
-        sys.exit("voice-bridge-mcp runs on macOS only (it uses Core Audio process taps, macOS 14.2+).")
-    major, minor = (int(x) for x in (platform.mac_ver()[0].split(".") + ["0"])[:2])
-    if (major, minor) < (14, 2):
-        sys.exit(f"voice-bridge-mcp needs macOS 14.2+ (found {platform.mac_ver()[0]}).")
+    if IS_WIN:
+        if sys.getwindowsversion().build < 19041:
+            sys.exit("voice-bridge-mcp needs Windows 10 2004+ (build 19041) for WASAPI process loopback.")
+    elif sys.platform != "darwin":
+        sys.exit("voice-bridge-mcp runs on macOS 14.2+ or Windows 10 2004+.")
+    else:
+        main_mac_check()
     if "--install-browser" in sys.argv:
         subprocess.run([sys.executable, "-m", "playwright", "install", "webkit"], check=True)
         return
     asyncio.run(serve())
+
+
+def main_mac_check() -> None:
+    major, minor = (int(x) for x in (platform.mac_ver()[0].split(".") + ["0"])[:2])
+    if (major, minor) < (14, 2):
+        sys.exit(f"voice-bridge-mcp needs macOS 14.2+ (found {platform.mac_ver()[0]}).")
 
 
 if __name__ == "__main__":
