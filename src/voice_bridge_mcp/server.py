@@ -2,10 +2,10 @@
 
 The page never touches real devices:
   * Microphone: a WebAudio graph that is silent until `say` plays TTS speech into it
-    (macOS `say`, or SAPI on Windows).
+    (macOS `say`, SAPI on Windows, espeak-ng on Linux).
   * Camera: a moving canvas.
   * Speakers: an OS process tap (proctap.swift: Core Audio, macOS 14.2+; winproctap.py: WASAPI process
-    loopback, Windows 10 2004+) captures ALL audio the browser plays
+    loopback, Windows 10 2004+; linproctap.py: a private PulseAudio/PipeWire null sink on Linux) captures ALL audio the browser plays
     (any site, any API) and mutes that browser at the OS level. Other apps keep their sound. `listen`
     reads from that stream. If the tap can't start, an in-page fallback captures WebRTC/element audio.
 
@@ -43,7 +43,8 @@ HERE = Path(__file__).resolve().parent
 TAP_SRC = HERE / "proctap.swift"
 TAP_BIN = Path.home() / ".cache" / "voice_bridge" / "proctap"
 IS_WIN = sys.platform == "win32"
-DEFAULT_VOICE = "" if IS_WIN else "Samantha"
+IS_LINUX = sys.platform.startswith("linux")
+DEFAULT_VOICE = "" if (IS_WIN or IS_LINUX) else "Samantha"
 CHROME_PROFILE = Path(os.environ.get("VOICE_BRIDGE_CHROME_PROFILE", Path.home() / ".cache" / "voice_bridge" / "chrome_profile"))
 
 
@@ -56,6 +57,9 @@ class ProcTap:
         if IS_WIN:
             # WASAPI process loopback of this server's process tree (every browser we launch is in it).
             cmd = [sys.executable, "-m", "voice_bridge_mcp.winproctap", str(os.getpid())]
+        elif IS_LINUX:
+            # Private null sink; the browser is launched with PULSE_SINK=sink_name(tag) so it plays only there.
+            cmd = [sys.executable, "-m", "voice_bridge_mcp.linproctap", sink_name(tag), str(os.getpid())]
         else:
             if not TAP_BIN.exists() or TAP_BIN.stat().st_mtime < TAP_SRC.stat().st_mtime:
                 TAP_BIN.parent.mkdir(parents=True, exist_ok=True)
@@ -67,6 +71,7 @@ class ProcTap:
         self.chunks: deque[np.ndarray] = deque()
         self.buffered = 0
         self.lock = threading.Lock()
+        self.ready = threading.Event()
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self) -> None:
@@ -74,8 +79,10 @@ class ProcTap:
         assert out
         header = out.readline().decode().strip()  # "RATE <hz>", sent when the first tap is built
         if not header.startswith("RATE "):
+            self.ready.set()
             return
         self.rate = int(header.split()[1])
+        self.ready.set()
         rest = b""
         while chunk := out.read1(65536):
             rest += chunk
@@ -102,6 +109,23 @@ class ProcTap:
             self.proc.wait(timeout=3)
         except Exception:
             self.proc.kill()
+
+def sink_name(tag: str) -> str:
+    return f"voice_bridge_{tag[:12]}"
+
+
+def _linux_tts(text: str, voice: str, rate_wpm: int) -> Path:
+    """Linux stand-in for macOS `say`: espeak-ng (or espeak) writes a WAV. The page decodes any sample rate."""
+    import shutil
+    exe = shutil.which("espeak-ng") or shutil.which("espeak")
+    if not exe:
+        raise RuntimeError("Linux TTS needs espeak-ng (e.g. `sudo apt install espeak-ng`)")
+    wav = OUT_DIR / f"say_{time.time_ns()}.wav"
+    cmd = [exe, "-s", str(rate_wpm), "-w", str(wav), text]
+    if not voice or subprocess.run(cmd[:1] + ["-v", voice] + cmd[1:], capture_output=True).returncode != 0:
+        subprocess.run(cmd, check=True, capture_output=True)  # unknown voice name: default voice
+    return wav
+
 
 WIN_TTS_PS = r"""
 Add-Type -AssemblyName System.Speech
@@ -350,6 +374,21 @@ class Bridge:
         self.pw = await async_playwright().start()
         tag = uuid.uuid4().hex
         env = {**os.environ, "VOICE_BRIDGE_TAG": tag}
+        self.tap = None
+        if IS_LINUX:
+            # The sink must exist before the browser opens audio streams, so start the tap first.
+            env["PULSE_SINK"] = sink_name(tag)
+            try:
+                self.tap = ProcTap(tag)
+                await asyncio.to_thread(self.tap.ready.wait, 5)
+                if not self.tap.rate:
+                    raise RuntimeError("linproctap failed (needs pactl/parec, see proctap.log)")
+            except Exception as e:
+                self.log_lines.append(f"proctap unavailable, using in-page capture: {e!r}")
+                if self.tap:
+                    self.tap.stop()
+                self.tap = None
+                env.pop("PULSE_SINK")
         if browser == "chrome":
             CHROME_PROFILE.mkdir(parents=True, exist_ok=True)
             self.context = await self.pw.chromium.launch_persistent_context(
@@ -357,7 +396,7 @@ class Bridge:
                 ignore_default_args=["--enable-automation"], args=["--disable-blink-features=AutomationControlled"],
                 viewport={"width": 1440, "height": 900})
             # Chrome's audio helper doesn't keep the env tag, so the tap also matches the browser's process tree.
-            out = "" if IS_WIN else subprocess.run(["pgrep", "-f", f"MacOS/Google Chrome .*{CHROME_PROFILE}"], capture_output=True, text=True).stdout
+            out = "" if (IS_WIN or IS_LINUX) else subprocess.run(["pgrep", "-f", f"MacOS/Google Chrome .*{CHROME_PROFILE}"], capture_output=True, text=True).stdout
             roots = [int(x) for x in out.split()]
         else:
             try:
@@ -371,11 +410,12 @@ class Bridge:
                 self.browser = await self.pw.webkit.launch(headless=headless, env=env)
             self.context = await self.browser.new_context(viewport={"width": 1440, "height": 900})
             roots = []
-        try:
-            self.tap = ProcTap(tag, roots)
-        except Exception as e:
-            self.log_lines.append(f"proctap unavailable, using in-page capture: {e!r}")
-            self.tap = None
+        if not IS_LINUX:
+            try:
+                self.tap = ProcTap(tag, roots)
+            except Exception as e:
+                self.log_lines.append(f"proctap unavailable, using in-page capture: {e!r}")
+                self.tap = None
         await self.context.expose_binding("__simTTS", self._tts_binding)
         # With the OS tap running, pages play normally (the tap mutes and records them).
         await self.context.add_init_script(("window.__simOsTap = true;\n" if self.tap else "") + INIT_JS)
@@ -396,6 +436,8 @@ class Bridge:
 
     @staticmethod
     def _tts_b64(text: str, voice: str = DEFAULT_VOICE, rate_wpm: int = 175) -> str:
+        if IS_LINUX:
+            return base64.b64encode(_linux_tts(text, voice, rate_wpm).read_bytes()).decode()
         if IS_WIN:
             return base64.b64encode(_win_tts(text, voice, rate_wpm).read_bytes()).decode()
         voice = voice or "Samantha"
@@ -565,8 +607,8 @@ IDLE_SECONDS = float(os.environ.get("VOICE_BRIDGE_IDLE_SECONDS", "600"))
 
 def kill_orphan_taps() -> None:
     """proctap helpers whose server died (reparented to launchd) keep the macOS recording indicator on.
-    On Windows the helper exits by itself when the server (its loopback root) goes away."""
-    if IS_WIN:
+    On Windows and Linux the helper exits by itself when the server (its root pid) goes away."""
+    if IS_WIN or IS_LINUX:
         return
     out = subprocess.run(["ps", "-Ao", "pid=,ppid=,comm="], capture_output=True, text=True).stdout
     for row in out.splitlines():
@@ -654,8 +696,10 @@ def main() -> None:
     if IS_WIN:
         if sys.getwindowsversion().build < 19041:
             sys.exit("voice-bridge-mcp needs Windows 10 2004+ (build 19041) for WASAPI process loopback.")
+    elif IS_LINUX:
+        pass  # needs PulseAudio or PipeWire (pipewire-pulse) for the tap, espeak-ng for TTS; both degrade gracefully
     elif sys.platform != "darwin":
-        sys.exit("voice-bridge-mcp runs on macOS 14.2+ or Windows 10 2004+.")
+        sys.exit("voice-bridge-mcp runs on macOS 14.2+, Windows 10 2004+, or Linux.")
     else:
         main_mac_check()
     if "--install-browser" in sys.argv:

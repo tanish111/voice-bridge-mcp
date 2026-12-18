@@ -1,4 +1,4 @@
-# voice-bridge-mcp (macOS and Windows, internal)
+# voice-bridge-mcp (macOS, Windows and Linux, internal)
 
 MCP server that lets an agent use a real web page by voice in Playwright WebKit (the Safari engine):
 
@@ -12,6 +12,10 @@ MCP server that lets an agent use a real web page by voice in Playwright WebKit 
 
 Requirements: macOS 14.2+, Xcode command line tools (`swiftc`), `uv`.
 Or Windows 10 2004+ (build 19041) / Windows 11, `uv`, PowerShell (built in).
+Or Linux with PulseAudio or PipeWire (`pipewire-pulse`), `pactl`/`parec` (`pulseaudio-utils`), `espeak-ng`, `uv`.
+On Linux the browser plays into a private null sink (`PULSE_SINK`), so it is silent on your speakers and is recorded
+from the sink monitor. WebKit needs system libraries once: `uv run python -m playwright install-deps webkit` (sudo).
+`say` voices on Linux are espeak-ng names (`espeak-ng --voices`). The default is the system default voice.
 First use: macOS asks once to allow audio recording for the terminal/agent app.
 
 ## Install and register (one step)
