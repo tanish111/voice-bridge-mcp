@@ -227,13 +227,25 @@ INIT_JS = r"""
     return origConnect.call(this, target, ...rest);
   };
 
-  // ---- Microphone: silent until __simSpeak plays a clip into it. ----
+  // ---- Microphone: comfort noise (~-60 dBFS) plus whatever __simSpeak plays into it. ----
+  // A real mic never sends digital zero; pure silence lets Opus DTX starve the publisher and
+  // LiveKit then reports 'connection quality lost' and forces a full reconnect.
+  const COMFORT_NOISE_AMPLITUDE = 0.001;  // ~-60 dBFS: quiet room; above ~-45 dBFS may trip the agent's VAD
+  const COMFORT_NOISE_SECONDS = 2;
   let mic = null;
   function micGraph() {
     if (mic) return mic;
     const ctx = new AC(); sim.ours.add(ctx);
     const gain = ctx.createGain(); const dest = ctx.createMediaStreamDestination();
     origConnect.call(gain, dest);
+    const noiseBuffer = ctx.createBuffer(1, ctx.sampleRate * COMFORT_NOISE_SECONDS, ctx.sampleRate);
+    const noiseSamples = noiseBuffer.getChannelData(0);
+    for (let sampleIndex = 0; sampleIndex < noiseSamples.length; sampleIndex++) {
+      noiseSamples[sampleIndex] = (Math.random() * 2 - 1) * COMFORT_NOISE_AMPLITUDE;
+    }
+    const noiseSource = ctx.createBufferSource();
+    noiseSource.buffer = noiseBuffer; noiseSource.loop = true;
+    origConnect.call(noiseSource, gain); noiseSource.start();
     const canvas = document.createElement('canvas'); canvas.width = 640; canvas.height = 480;
     const g = canvas.getContext('2d'); let t = 0;
     setInterval(() => { t++; g.fillStyle = `hsl(${t % 360},50%,40%)`; g.fillRect(0, 0, 640, 480);
@@ -257,6 +269,8 @@ INIT_JS = r"""
   def('getUserMedia', async (c) => {
     sim.gum.push(JSON.stringify(c || {}));
     const m = micGraph();
+    // Resume now, not only on first speak: a suspended context emits no frames at all.
+    if (m.ctx.state !== 'running') m.ctx.resume().catch(error => sim.errors.push('mic resume: ' + error));
     const tracks = [];
     if (!c || c.audio) tracks.push(m.dest.stream.getAudioTracks()[0].clone());
     if (c && c.video) tracks.push(m.video.clone());
