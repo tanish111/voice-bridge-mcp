@@ -49,6 +49,26 @@ DEFAULT_VOICE = "" if (IS_WIN or IS_LINUX) else "Samantha"
 DEFAULT_BROWSER = "chromium" if IS_LINUX else "webkit"
 CHROMIUM_ARGS = ["--autoplay-policy=no-user-gesture-required", "--use-fake-ui-for-media-stream"]
 CHROME_PROFILE = Path(os.environ.get("VOICE_BRIDGE_CHROME_PROFILE", Path.home() / ".cache" / "voice_bridge" / "chrome_profile"))
+# listen: a 30 ms frame louder than VOICE_RMS_THRESHOLD counts as speech. Once speech has been heard, listen returns
+# after DEFAULT_END_SILENCE_SECONDS of quiet instead of sleeping out its whole window (which kept a simulated candidate
+# silent for ~10 s after short questions, long enough for an interviewer's "are you still there?" timeout).
+VOICE_RMS_THRESHOLD = 0.01
+VOICE_FRAME_SECONDS = 0.03
+DEFAULT_END_SILENCE_SECONDS = 1.5
+LISTEN_POLL_SECONDS = 0.2
+
+
+def seconds_quiet_after_speech(samples: np.ndarray, rate: int) -> float | None:
+    """Seconds of quiet after the last voiced frame of `samples`, or None if nothing in it was speech."""
+    frame_length = int(rate * VOICE_FRAME_SECONDS)
+    frame_count = len(samples) // frame_length if frame_length else 0
+    if frame_count == 0:
+        return None
+    frames = samples[: frame_count * frame_length].reshape(frame_count, frame_length)
+    voiced_frames = np.flatnonzero(np.sqrt(np.mean(frames ** 2, axis=1)) > VOICE_RMS_THRESHOLD)
+    if len(voiced_frames) == 0:
+        return None
+    return (len(samples) - (voiced_frames[-1] + 1) * frame_length) / rate
 
 
 class ProcTap:
@@ -375,6 +395,8 @@ class Bridge:
         self.context: BrowserContext | None = None
         self.page: Page | None = None
         self.whisper = None
+        self.whisper_warmup: asyncio.Future | None = None
+        self.whisper_lock = threading.Lock()
         self.log_lines: list[str] = []
         self.tap: ProcTap | None = None
 
@@ -451,6 +473,8 @@ class Bridge:
         await self.context.add_init_script(("window.__simOsTap = true;\n" if self.tap else "") + INIT_JS)
         self.page = self.context.pages[0] if self.context.pages else await self.context.new_page()
         self.page.on("console", lambda m: self.log_lines.append(f"{m.type}: {m.text[:300]}") if m.type in ("error", "warning") else None)
+        # Load the speech model now, while the page joins, so the first listen doesn't spend ~5-11 s on it.
+        self.whisper_warmup = asyncio.get_running_loop().run_in_executor(None, self._load_model)
         await self.page.goto(url, wait_until="domcontentloaded", timeout=120000)
         await asyncio.sleep(3)
         return await self.status()
@@ -507,9 +531,11 @@ class Bridge:
         }""", [text, voice, rate, wait])
 
     def _load_model(self) -> None:
-        if self.whisper is None:
-            from faster_whisper import WhisperModel
-            self.whisper = WhisperModel("tiny.en", device="cpu", compute_type="int8")
+        # open_interview's warm-up and listen can both get here at once; load the model only once.
+        with self.whisper_lock:
+            if self.whisper is None:
+                from faster_whisper import WhisperModel
+                self.whisper = WhisperModel("tiny.en", device="cpu", compute_type="int8")
 
     def _transcribe(self, path: Path) -> str:
         self._load_model()
@@ -521,31 +547,51 @@ class Bridge:
         segments, _ = self.whisper.transcribe(a, vad_filter=True)
         return " ".join(s.text.strip() for s in segments)
 
-    async def listen(self, seconds: float = 8, transcribe: bool = True) -> dict:
+    async def _pull_playback(self) -> tuple[np.ndarray, int, str]:
+        """Everything the page played since the last pull, as mono float32 samples."""
+        if self.tap and self.tap.alive():
+            samples, rate = self.tap.pull()
+            return samples.astype(np.float32, copy=False), rate or 48000, "os_process_tap"
+        pulled = await self.page.evaluate("window.__simPull()")
+        pcm = np.frombuffer(base64.b64decode(pulled["b64"]), dtype=np.int16)
+        return pcm.astype(np.float32) / 32768, int(pulled["rate"] or 48000), "in_page"
+
+    async def listen(self, seconds: float = 8, transcribe: bool = True,
+                     end_silence_seconds: float = DEFAULT_END_SILENCE_SECONDS) -> dict:
+        """Wait up to `seconds`; return early once the page has spoken and then been quiet for `end_silence_seconds`
+        (0 = always wait the full time)."""
         assert self.page, "call open_interview first"
         # Load the speech model in parallel with capture so the first call stays under the client timeout.
         warm = asyncio.get_running_loop().run_in_executor(None, self._load_model) if transcribe else None
         await self._gesture()
-        await asyncio.sleep(seconds)
-        if self.tap and self.tap.alive():
-            samples, rate = self.tap.pull()
-            rate = rate or 48000
-            pcm = (np.clip(samples, -1, 1) * 32767).astype(np.int16)
-            source = "os_process_tap"
-        else:
-            data = await self.page.evaluate("window.__simPull()")
-            rate = int(data["rate"] or 48000)
-            pcm = np.frombuffer(base64.b64decode(data["b64"]), dtype=np.int16)
-            source = "in_page"
-        out: dict[str, Any] = {"source": source, "captured_seconds": round(len(pcm) / rate, 2) if rate else 0}
+        loop = asyncio.get_running_loop()
+        started_at = loop.time()
+        deadline = started_at + seconds
+        pieces: list[np.ndarray] = []
+        rate, source, ended_by = 48000, "in_page", "timeout"
+        while True:
+            await asyncio.sleep(max(0.0, min(LISTEN_POLL_SECONDS, deadline - loop.time())))
+            samples, rate, source = await self._pull_playback()
+            pieces.append(samples)
+            if end_silence_seconds > 0:
+                quiet_seconds = seconds_quiet_after_speech(np.concatenate(pieces), rate)
+                if quiet_seconds is not None and quiet_seconds >= end_silence_seconds:
+                    ended_by = "end_of_speech"
+                    break
+            if loop.time() >= deadline:
+                break
+        playback = np.concatenate(pieces)
+        pcm = (np.clip(playback, -1, 1) * 32767).astype(np.int16)
+        out: dict[str, Any] = {"source": source, "captured_seconds": round(len(pcm) / rate, 2) if rate else 0,
+                               "ended_by": ended_by, "waited_seconds": round(loop.time() - started_at, 2)}
         if len(pcm) == 0:
             out["heard"] = False
             out["note"] = "no audio captured yet (page hasn't played anything)"
             return out
         f = pcm.astype(np.float32) / 32768
-        frame = int(rate * 0.03)
+        frame = int(rate * VOICE_FRAME_SECONDS)
         rms = np.sqrt(np.mean(f[: len(f) // frame * frame].reshape(-1, frame) ** 2, axis=1)) if len(f) >= frame else np.array([0.0])
-        voiced = float(np.mean(rms > 0.01))
+        voiced = float(np.mean(rms > VOICE_RMS_THRESHOLD))
         wav = OUT_DIR / f"agent_{int(time.time() * 1000)}.wav"
         with wave.open(str(wav), "wb") as w:
             w.setnchannels(1); w.setsampwidth(2); w.setframerate(rate); w.writeframes(pcm.tobytes())
@@ -618,8 +664,9 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "voice": {"type": "string"}, "rate_wpm": {"type": "integer"}}, "required": ["text"]}},
     {"name": "speak", "description": "Speak text with the page's window.speechSynthesis API, redirected into the virtual microphone (the page itself calling speechSynthesis.speak is redirected the same way).",
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "voice": {"type": "string", "description": "speechSynthesis voice name, e.g. Samantha"}, "rate": {"type": "number", "default": 1.0}, "wait": {"type": "boolean", "default": True}}, "required": ["text"]}},
-    {"name": "listen", "description": "Wait N seconds, then return all audio the browser played since the last listen (any site): whether speech was heard, a WAV path, and a transcript.",
-     "inputSchema": {"type": "object", "properties": {"seconds": {"type": "number", "default": 8}, "transcribe": {"type": "boolean", "default": True}}}},
+    {"name": "listen", "description": "Return all audio the browser played since the last listen (any site): whether speech was heard, a WAV path, and a transcript. Waits up to `seconds`, but returns as soon as the page has spoken and then gone quiet for `end_silence_seconds` (ended_by says which); call it again if the speaker was only pausing.",
+     "inputSchema": {"type": "object", "properties": {"seconds": {"type": "number", "default": 8, "description": "Longest wait"}, "transcribe": {"type": "boolean", "default": True},
+         "end_silence_seconds": {"type": "number", "default": DEFAULT_END_SILENCE_SECONDS, "description": "Quiet after speech that ends the wait; 0 = always wait the full `seconds`"}}}},
     {"name": "status", "description": "Mic/capture state, visible buttons and page text.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "click", "description": "Click a button or text on the page.",
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}, "required": ["text"]}},
