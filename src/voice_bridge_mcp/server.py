@@ -45,6 +45,9 @@ TAP_BIN = Path.home() / ".cache" / "voice_bridge" / "proctap"
 IS_WIN = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
 DEFAULT_VOICE = "" if (IS_WIN or IS_LINUX) else "Samantha"
+# Playwright's Linux WebKit has no WebRTC, so LiveKit can't connect there; its bundled Chromium works on amd64 and arm64.
+DEFAULT_BROWSER = "chromium" if IS_LINUX else "webkit"
+CHROMIUM_ARGS = ["--autoplay-policy=no-user-gesture-required", "--use-fake-ui-for-media-stream"]
 CHROME_PROFILE = Path(os.environ.get("VOICE_BRIDGE_CHROME_PROFILE", Path.home() / ".cache" / "voice_bridge" / "chrome_profile"))
 
 
@@ -381,9 +384,23 @@ class Bridge:
         await self.page.mouse.click(2, 2)
         await self.page.evaluate("window.__simResume && window.__simResume()")
 
-    async def open_interview(self, url: str, headless: bool = True, browser: str = "webkit") -> dict:
-        """browser="webkit" (Playwright WebKit) or "chrome" (installed Google Chrome with a persistent profile
+    async def _launch_bundled(self, engine_name: str, **launch_options: object) -> None:
+        """Launch one of Playwright's bundled browsers, downloading it on first use."""
+        engine = getattr(self.pw, engine_name)
+        try:
+            self.browser = await engine.launch(**launch_options)
+        except Exception as error:
+            if "Executable doesn't exist" not in str(error):
+                raise
+            await asyncio.to_thread(subprocess.run, [sys.executable, "-m", "playwright", "install", engine_name],
+                                    check=True, capture_output=True)
+            self.browser = await engine.launch(**launch_options)
+
+    async def open_interview(self, url: str, headless: bool = True, browser: str | None = None) -> dict:
+        """browser="webkit" (Playwright WebKit, default on macOS/Windows), "chromium" (Playwright's bundled Chromium,
+        default on Linux, where WebKit has no WebRTC) or "chrome" (installed Google Chrome with a persistent profile
         at CHROME_PROFILE, so a Google sign-in survives restarts; needed for Google Meet)."""
+        browser = browser or DEFAULT_BROWSER
         await self.close()
         self.pw = await async_playwright().start()
         tag = uuid.uuid4().hex
@@ -412,18 +429,17 @@ class Bridge:
             # Chrome's audio helper doesn't keep the env tag, so the tap also matches the browser's process tree.
             out = "" if (IS_WIN or IS_LINUX) else subprocess.run(["pgrep", "-f", f"MacOS/Google Chrome .*{CHROME_PROFILE}"], capture_output=True, text=True).stdout
             roots = [int(x) for x in out.split()]
-        else:
-            try:
-                self.browser = await self.pw.webkit.launch(headless=headless, env=env)
-            except Exception as e:
-                if "Executable doesn't exist" not in str(e):
-                    raise
-                # First run: fetch Playwright's WebKit build, then retry.
-                await asyncio.to_thread(subprocess.run, [sys.executable, "-m", "playwright", "install", "webkit"], check=True,
-                                        capture_output=True)
-                self.browser = await self.pw.webkit.launch(headless=headless, env=env)
+        elif browser == "chromium":
+            await self._launch_bundled("chromium", headless=headless, env=env, args=CHROMIUM_ARGS)
+            self.context = await self.browser.new_context(viewport={"width": 1440, "height": 900},
+                                                          permissions=["microphone", "camera"])
+            roots = []
+        elif browser == "webkit":
+            await self._launch_bundled("webkit", headless=headless, env=env)
             self.context = await self.browser.new_context(viewport={"width": 1440, "height": 900})
             roots = []
+        else:
+            raise ValueError(f"unknown browser {browser!r}: use webkit, chromium or chrome")
         if not IS_LINUX:
             try:
                 self.tap = ProcTap(tag, roots)
@@ -595,9 +611,9 @@ class Bridge:
 
 
 TOOLS = [
-    {"name": "open_interview", "description": "Open any URL in Playwright WebKit with a virtual mic/camera; the browser's audio is muted at the OS level and recorded for listen.",
+    {"name": "open_interview", "description": "Open any URL in a Playwright browser with a virtual mic/camera; the browser's audio is muted at the OS level and recorded for listen.",
      "inputSchema": {"type": "object", "properties": {"url": {"type": "string"}, "headless": {"type": "boolean", "default": True},
-         "browser": {"type": "string", "enum": ["webkit", "chrome"], "default": "webkit", "description": "chrome = installed Google Chrome with a persistent profile (sign in once); use for Google Meet"}}, "required": ["url"]}},
+         "browser": {"type": "string", "enum": ["webkit", "chromium", "chrome"], "description": "Default: webkit on macOS/Windows, chromium on Linux (Linux WebKit has no WebRTC). chromium = Playwright's bundled Chromium. chrome = installed Google Chrome with a persistent profile (sign in once); use for Google Meet"}}, "required": ["url"]}},
     {"name": "say", "description": "Speak text into the virtual microphone (macOS `say` / Windows SAPI).",
      "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}, "voice": {"type": "string"}, "rate_wpm": {"type": "integer"}}, "required": ["text"]}},
     {"name": "speak", "description": "Speak text with the page's window.speechSynthesis API, redirected into the virtual microphone (the page itself calling speechSynthesis.speak is redirected the same way).",
@@ -717,7 +733,7 @@ def main() -> None:
     else:
         main_mac_check()
     if "--install-browser" in sys.argv:
-        subprocess.run([sys.executable, "-m", "playwright", "install", "webkit"], check=True)
+        subprocess.run([sys.executable, "-m", "playwright", "install", DEFAULT_BROWSER], check=True)
         return
     asyncio.run(serve())
 

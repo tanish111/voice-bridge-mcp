@@ -7,21 +7,23 @@ MCP server that lets an agent use a real web page by voice in Playwright WebKit 
   only that browser. `listen` returns a WAV and a transcript (faster-whisper, local).
 - **speechSynthesis into the mic.** Browsers send `speechSynthesis` straight to the OS speaker with no stream,
   so the page's `speechSynthesis.speak()` is redirected: macOS TTS renders it into the virtual mic. `speak` uses it.
-- Tools: `open_interview` (any URL, `browser`: `webkit` or `chrome`), `say`, `speak`, `listen`, `status`, `click`, `fill`,
+- Tools: `open_interview` (any URL, `browser`: `webkit`, `chromium` or `chrome`), `say`, `speak`, `listen`, `status`, `click`, `fill`,
   `screenshot`, `eval_js`, `close`.
 
 Requirements: macOS 14.2+, Xcode command line tools (`swiftc`), `uv`.
 Or Windows 10 2004+ (build 19041) / Windows 11, `uv`, PowerShell (built in).
 Or Linux with PulseAudio or PipeWire (`pipewire-pulse`), `pactl`/`parec` (`pulseaudio-utils`), `espeak-ng`, `uv`.
 On Linux the browser plays into a private null sink (`PULSE_SINK`), so it is silent on your speakers and is recorded
-from the sink monitor. WebKit needs system libraries once: `uv run python -m playwright install-deps webkit` (sudo).
+from the sink monitor. Linux defaults to Playwright's bundled Chromium (amd64 and arm64), because Playwright's Linux
+WebKit has no WebRTC and LiveKit pages can't connect in it. Install it with its system libraries once:
+`uv run python -m playwright install --with-deps chromium` (sudo).
 `say` voices on Linux are espeak-ng names (`espeak-ng --voices`). The default is the system default voice.
 First use: macOS asks once to allow audio recording for the terminal/agent app.
 
 ## Install and register (one step)
 
 No separate install. The agent launches the server through `uv`, which creates the environment and installs
-dependencies on first start (cached afterwards). The WebKit browser downloads on first `open_interview`.
+dependencies on first start (cached afterwards). The browser (WebKit, or Chromium on Linux) downloads on first `open_interview`.
 
 Claude Code, from a checkout of this (private) repo:
 
